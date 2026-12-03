@@ -62,19 +62,18 @@ def _fail(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     return result
 
 
 def policy(profile=DEFAULT_PROFILE):
     """Report the pin width and the lifetime of one profile."""
-    _profile(profile)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = _profile(profile)
     return {
         "profile": profile,
         "pin_len": entry["pin_len"],
         "max_age": entry["max_age"],
-        "blob_len": BLOB_LEN,
+        "blob_len": 8 + entry["pin_len"] + 1 + 4 + 1,
     }
 
 
@@ -87,7 +86,7 @@ def fingerprint(parts):
         raw = str(part).encode("utf-8")
         if not raw:
             raise ValueError(ERROR)
-        body += raw
+        body += len(raw).to_bytes(4, "big") + raw
     return _digest(b"sessbind-fingerprint", body)
 
 
@@ -95,7 +94,9 @@ def encode_session(session):
     """Write the fixed length session blob."""
     entry = _profile(str(session["profile"]))
     body = _pad(str(session["subject"]).encode("ascii"), 8)
-    pin = bytes(session["pin"])[: entry["pin_len"]]
+    pin = bytes(session["pin"])
+    if len(pin) != entry["pin_len"]:
+        raise ValueError(ERROR)
     generation = int(session["generation"])
     if not 1 <= generation <= 255:
         raise ValueError(ERROR)
@@ -114,21 +115,26 @@ def encode_session(session):
 def decode_session(blob):
     """Read the fixed length session blob, refusing trailing bytes."""
     data = bytes(blob)
-    if len(data) < BLOB_LEN:
+    if len(data) != BLOB_LEN:
         raise ValueError(ERROR)
-    profile = NAMES.get(data[45])
+    profile = NAMES.get(data[-1])
     if profile is None:
         raise ValueError(ERROR)
     entry = PROFILES[profile]
-    pin = data[8 : 8 + entry["pin_len"]]
-    generation = data[40]
+    pin_len = entry["pin_len"]
+    generation_at = 8 + pin_len
+    issued_at = generation_at + 1
+    profile_at = issued_at + 4
+    if data[profile_at] != data[-1]:
+        raise ValueError(ERROR)
+    generation = data[generation_at]
     if not 1 <= generation <= 255:
         raise ValueError(ERROR)
     return {
         "subject": _unpad(data[0:8]),
-        "pin": pin,
+        "pin": data[8 : 8 + pin_len],
         "generation": generation,
-        "issued": int.from_bytes(data[41:45], "big"),
+        "issued": int.from_bytes(data[issued_at:profile_at], "big"),
         "profile": profile,
     }
 
@@ -149,6 +155,7 @@ def rotate(session, parts, now):
     """Rebind the session to new parts and bump the generation."""
     _profile(str(session["profile"]))
     fresh = dict(session)
+    fresh["pin"] = fingerprint(parts)
     fresh["generation"] = int(session["generation"]) + 1
     fresh["issued"] = int(now)
     return {
@@ -187,12 +194,11 @@ def verify(session, parts, now, generation):
     pin = bytes(session["pin"])
     if len(pin) != entry["pin_len"]:
         return _fail(result, "parse", "malformed_session")
-    result["pin"] = pin
-    if pin[:8] != fingerprint(parts)[:8]:
+    if pin != fingerprint(parts):
         return _fail(result, "pin", "pin_mismatch")
-    if stamp > issued + entry["max_age"]:
+    if stamp >= issued + entry["max_age"]:
         return _fail(result, "window", "expired")
-    if seen > stored:
+    if seen != stored:
         return _fail(result, "generation", "stale_generation")
     result["state"] = "active"
     result["stage"] = "settle"
